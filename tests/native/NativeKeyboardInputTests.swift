@@ -212,7 +212,9 @@ final class NativeKeyboardInputTests:XCTestCase{
     }
     func testPointerClickCarriesWindowNumberAndWindowLocalLocationOnAPrivateSource() throws {
         let frame=CGRect(x:80,y:120,width:900,height:640)
-        let plan=try NativeInputPlan.click(at:CGPoint(x:384,y:195),window:2341,frame:frame,primaryScreenHeight:1117)
+        // NSEvent flips Y using the real primary screen, just as in the helper.
+        let height = try XCTUnwrap(NSScreen.screens.first?.frame.height)
+        let plan=try NativeInputPlan.click(at:CGPoint(x:384,y:195),window:2341,frame:frame,primaryScreenHeight:height)
         plan.bind(pid:42,tag:99)
         XCTAssertEqual(plan.events.map(\.type),[.leftMouseDown,.leftMouseUp]);XCTAssertEqual(plan.kind,"pointer_click")
         for event in plan.events {
@@ -225,7 +227,7 @@ final class NativeKeyboardInputTests:XCTestCase{
             XCTAssertEqual(event.getIntegerValueField(.eventSourceStateID),Int64(plan.source.sourceStateID.rawValue))
         }
         XCTAssertTrue(NativeInputPlan.downTypes.contains(plan.events[0].type));XCTAssertTrue(NativeInputPlan.upTypes.contains(plan.events[1].type))
-        XCTAssertThrowsError(try NativeInputPlan.click(at:CGPoint(x:10,y:10),window:2341,frame:frame,primaryScreenHeight:1117))
-        XCTAssertThrowsError(try NativeInputPlan.click(at:CGPoint(x:384,y:195),window:0,frame:frame,primaryScreenHeight:1117))
+        XCTAssertThrowsError(try NativeInputPlan.click(at:CGPoint(x:10,y:10),window:2341,frame:frame,primaryScreenHeight:height))
+        XCTAssertThrowsError(try NativeInputPlan.click(at:CGPoint(x:384,y:195),window:0,frame:frame,primaryScreenHeight:height))
     }
 }
