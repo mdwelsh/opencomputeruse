@@ -45,6 +45,7 @@ private struct AccessibilitySnapshotRequest: Decodable {
     let appTarget: String
     let windowTitle: String?
     let windowID: CGWindowID?
+    let previousCapturedAt: UInt64?
 }
 
 private struct AccessibilityPointRequest: Decodable {
@@ -326,7 +327,7 @@ private final class ComputerUseHelper {
                     }
                     let cancellation = NativeRequestCancellation(requestURL: requestURL, owner: owner, parentPID: arguments.parentPID)
                     try cancellation.check()
-                    let response = captureApplicationSurface(request, arrival: arrival)
+                    let response = captureApplicationSurface(request, owner: owner, arrival: arrival)
                     try cancellation.check()
                     writeResponse(response, at: requestURL)
                 } catch {
@@ -535,7 +536,7 @@ private final class ComputerUseHelper {
         )
     }
 
-    private func captureApplicationSurface(_ request: HelperRequest, arrival: TimeInterval) -> HelperResponse {
+    private func captureApplicationSurface(_ request: HelperRequest, owner: NativeProcessIdentity, arrival: TimeInterval) -> HelperResponse {
         guard CGPreflightScreenCaptureAccess() else {
             return self.captureResponse(id: request.id, error: "Screen Recording permission is required")
         }
@@ -563,6 +564,9 @@ private final class ComputerUseHelper {
             try streamServer?.checkCaptureAllowed(windowIDs: requestedWindowIDs, pid: processID)
             // AX inventory shares the native queue; no capture or frame wait runs there.
             discovered = try nativeQueue.sync {
+                // Unlike actions, captures start on captureQueue. Select the
+                // requesting engine's snapshot before consulting retained roots.
+                self.loadSnapshot(for: owner)
                 let surface = try self.applicationSurface(processID: processID, requestedTitle: nil, retainedPin: preview.anchorWindowID)
                 sharingIndicators = Set(surface?.accessibilityWindows.filter { self.isWindowSharingIndicator($0.element) }.map(\.windowID) ?? [])
                 return surface
@@ -914,7 +918,10 @@ private final class ComputerUseHelper {
         let pointerBefore = NSEvent.mouseLocation
         let surface: ApplicationSurface?
         do {
-            surface = try self.applicationSurface(processID: processID, requestedTitle: requestedWindowTitle, requestedWindowID: snapshot.windowID)
+            let previous = request.capturedAt ?? snapshot.previousCapturedAt
+            let continuing = previous != nil && previous == snapshotCapturedAt && snapshotProcessIdentity == processIdentity
+            surface = try self.applicationSurface(processID: processID, requestedTitle: requestedWindowTitle,
+                requestedWindowID: snapshot.windowID, retainedPin: continuing ? snapshot.windowID : nil)
         } catch { return self.snapshotReadFailure(request, error: error, identity: processIdentity) }
         if surface == nil, snapshot.windowID != nil || requestedWindowTitle?.isEmpty != false {
             // This pinned window currently has no observable surface. Hidden,
@@ -1568,7 +1575,8 @@ private final class ComputerUseHelper {
                   (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == processID else { return nil }
             if (record[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue != true {
                 guard let candidate = OtherSpaceWindow(record: record, pin: pin, processID: processID) else { return nil }
-                return try self.otherSpaceSurface(candidate, application: application, roots: inventoriedAXWindows)
+                return try self.otherSpaceSurface(candidate, application: application, roots: inventoriedAXWindows,
+                                                  continuing: retainedPin == pin)
             }
             rawWindowList = inventory.filter { ($0[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true }
         } else {
@@ -1715,7 +1723,7 @@ private final class ComputerUseHelper {
     }
 
     private func otherSpaceSurface(_ candidate: OtherSpaceWindow, application: AXUIElement,
-                                   roots: [AXUIElement]) throws -> ApplicationSurface? {
+                                   roots: [AXUIElement], continuing: Bool) throws -> ApplicationSurface? {
         let locked = sessionLocked()
         if locked == true {
             throw NativeInteractionFailure(code: "session_locked", message: "The Mac is locked. Windows cannot be read until the Mac is unlocked.")
@@ -1731,9 +1739,19 @@ private final class ComputerUseHelper {
                 stringAttribute($0, kAXRoleAttribute as CFString) == kAXWindowRole as String
             }
         }
+        // Only the current workflow's exact pin can supply a missing AX root.
+        // Window Server has already revalidated the number and PID. A PID
+        // reused since observation must not inherit the previous app's handle.
+        var retained: AXUIElement?
+        if continuing, snapshotPin == candidate.id, let identity = snapshotProcessIdentity,
+           identity.pid == candidate.pid, let node = snapshotWindows[candidate.id],
+           try NativeProcessIdentity.read(candidate.pid) == identity {
+            retained = snapshotElements[node.id]
+        }
         var owner: pid_t = 0
         var minimized: CFTypeRef?
-        guard let root = candidate.root(in: candidates, windowID: NativeWindowIdentity.read, equal: { CFEqual($0, $1) }),
+        guard let root = candidate.root(in: candidates, retained: retained,
+                                        windowID: NativeWindowIdentity.read, equal: { CFEqual($0, $1) }),
               AXUIElementGetPid(root, &owner) == .success,
               stringAttribute(root, kAXRoleAttribute as CFString) == kAXWindowRole as String,
               AXUIElementCopyAttributeValue(root, kAXMinimizedAttribute as CFString, &minimized) == .success,

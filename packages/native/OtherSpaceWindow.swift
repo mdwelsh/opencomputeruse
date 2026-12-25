@@ -26,13 +26,19 @@ struct OtherSpaceWindow {
 
     /// Never use frame/title matching across desktops. Identically positioned
     /// windows (even with identical titles) are common on different Spaces.
-    func root<T>(in roots: [T], windowID: (T) -> CGWindowID?, equal: (T, T) -> Bool) -> T? {
+    func root<T>(in roots: [T], retained: T? = nil,
+                 windowID: (T) -> CGWindowID?, equal: (T, T) -> Bool) -> T? {
         var match: T?
         for root in roots where windowID(root) == id {
             if let match, !equal(match, root) { return nil }
             match = root
         }
-        return match
+        if let match { return match }
+        // Background activation can clear AXMainWindow and AXFocusedWindow
+        // without invalidating the window itself. Never trust the cached ID:
+        // read it again from the live handle, then apply normal AX checks.
+        guard let retained, windowID(retained) == id else { return nil }
+        return retained
     }
 
     func permits(owner: pid_t, hidden: Bool?, minimized: Bool?, locked: Bool?) -> Bool {

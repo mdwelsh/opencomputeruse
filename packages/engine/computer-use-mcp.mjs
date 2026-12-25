@@ -176,6 +176,10 @@ async function captureAirpointObservation(appTarget, windowTitle, windowID, expe
           appTarget,
           ...(windowTitle ? { windowTitle } : {}),
           ...(windowID !== undefined ? { windowID } : {}),
+          // An explicit re-observation can reuse a live window handle, but
+          // never after engine/reset, even when the engine PID is unchanged.
+          ...(!expectedSnapshot && windowID !== undefined && windowID === latestAirpointObservation?.scopeWindowID
+            ? { previousCapturedAt: latestAirpointObservation.model.captured_at } : {}),
         },
       },
       { timeoutMs: 30_000, pollMs: 25 },

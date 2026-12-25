@@ -236,6 +236,22 @@ test('a window on another Space stays pinned for screenshots, actions and refres
   assert.deepEqual(requests.filter(r => r.action === 'accessibilitySnapshot').map(r => r.accessibilitySnapshot.windowID), [42, 42]);
 });
 
+test('only the current workflow can re-observe its retained off-Space window', async t => {
+  const raw = snapshot([{ ...window(42, 0), onScreen: false }]);
+  raw.surface.anchorWindowID = 42;
+  const { broker, requests } = await engineFixture(t, raw);
+  await broker.start();
+  const observePin = async window_id => {
+    await broker.request('tools/call', { name: 'use_observe', arguments: { app_target: 'Fixture', window_id } });
+    return requests.at(-1).accessibilitySnapshot.previousCapturedAt;
+  };
+  assert.equal(await observePin(42), undefined);
+  assert.equal(await observePin(42), raw.capturedAt);
+  await broker.reset();
+  assert.equal(await observePin(42), undefined, 'release clears the previous observation');
+  assert.equal(await observePin(43), undefined, 'a different window must be discovered independently');
+});
+
 test('a missing pinned window cannot fall back to a screenshot of other windows', async t => {
   const raw = snapshot([]);
   raw.surface.unavailableWindowID = 42;
