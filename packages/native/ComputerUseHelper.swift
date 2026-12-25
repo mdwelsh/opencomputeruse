@@ -32,6 +32,7 @@ private struct PreviewRequest: Decodable {
     let value: String
     let path: String
     let windowIDs: [CGWindowID]?
+    let anchorWindowID: CGWindowID?
 }
 
 private struct AppLaunchRequest: Decodable {
@@ -110,6 +111,7 @@ private struct AccessibilitySnapshotWindow: Encodable {
     let frame: AccessibilitySnapshotFrame
     let zIndex: Int
     let tree: AccessibilitySnapshotNode
+    var onScreen: Bool? = nil
 }
 
 private struct AccessibilitySnapshotSurface: Encodable {
@@ -154,6 +156,7 @@ private struct ApplicationSurface {
     let accessibilityWindows: [ApplicationSurfaceWindow]
     let captureWindows: [ApplicationSurfaceCaptureWindow]
     let frame: CGRect
+    var otherSpace: Bool = false
 }
 
 private struct ComputerUsePermissionStatus: Encodable {
@@ -216,6 +219,7 @@ private final class ComputerUseHelper {
     private var snapshotProcessID: pid_t?
     private var snapshotCapturedAt: UInt64?
     private var snapshotWindows: [CGWindowID: NativeInteractionNode] = [:]
+    private var snapshotPin: CGWindowID?
     private var snapshotKeyboardWindowIDs = Set<CGWindowID>()
     private var snapshotKeyboardReceiver: NativeKeyboardReceiver<AXUIElement>?
     private var snapshotProcessIdentity: NativeProcessIdentity?
@@ -228,6 +232,7 @@ private final class ComputerUseHelper {
         var processID: pid_t?
         var capturedAt: UInt64?
         var windows: [CGWindowID: NativeInteractionNode] = [:]
+        var pin: CGWindowID?
         var keyboardWindowIDs = Set<CGWindowID>()
         var keyboardReceiver: NativeKeyboardReceiver<AXUIElement>?
         var processIdentity: NativeProcessIdentity?
@@ -548,13 +553,17 @@ private final class ComputerUseHelper {
         guard destination.deletingLastPathComponent() == cacheDirectory else {
             return self.captureResponse(id: request.id, error: "Invalid application-surface destination")
         }
+        let requestedWindowIDs = Set(preview.windowIDs ?? [])
+        if preview.windowIDs?.isEmpty == true || preview.anchorWindowID.map({ !requestedWindowIDs.contains($0) }) == true {
+            return self.captureResponse(id: request.id, error: "No observed window is available for capture")
+        }
         let discovered: ApplicationSurface?
         var sharingIndicators = Set<CGWindowID>()
         do {
-            try streamServer?.checkCaptureAllowed(windowIDs: Set(preview.windowIDs ?? []), pid: processID)
+            try streamServer?.checkCaptureAllowed(windowIDs: requestedWindowIDs, pid: processID)
             // AX inventory shares the native queue; no capture or frame wait runs there.
             discovered = try nativeQueue.sync {
-                let surface = try self.applicationSurface(processID: processID, requestedTitle: nil)
+                let surface = try self.applicationSurface(processID: processID, requestedTitle: nil, retainedPin: preview.anchorWindowID)
                 sharingIndicators = Set(surface?.accessibilityWindows.filter { self.isWindowSharingIndicator($0.element) }.map(\.windowID) ?? [])
                 return surface
             }
@@ -564,7 +573,9 @@ private final class ComputerUseHelper {
             return self.captureResponse(id: request.id, error: "The application has no observable on-screen windows")
         }
         let discoveredWindows = discoveredSurface.captureWindows
-        let requestedWindowIDs = Set(preview.windowIDs ?? [])
+        if let pin = preview.anchorWindowID, !discoveredSurface.accessibilityWindows.contains(where: { $0.windowID == pin }) {
+            return self.captureResponse(id: request.id, error: "The observed window is no longer available for capture")
+        }
         let windows = requestedWindowIDs.isEmpty
             ? discoveredWindows
             : discoveredWindows.filter { requestedWindowIDs.contains($0.windowID) }
@@ -615,6 +626,19 @@ private final class ComputerUseHelper {
         NSRect(x: 0, y: 0, width: width, height: height).fill()
         if let image = liveImage {
             ApplicationSurfaceImage.draw(image, in: NSRect(x: 0, y: 0, width: width, height: height))
+        } else if discoveredSurface.otherSpace {
+            // Display crops only see the active desktop. Never fall back to the
+            // pixels at the same coordinates on that desktop.
+            guard let pin = preview.anchorWindowID, requestedWindowIDs == [pin],
+                  let window = self.shareableContent(onScreenOnly: false)?.windows.first(where: {
+                      $0.windowID == pin && $0.owningApplication?.processID == processID
+                  }), let image = self.captureImage(filter: SCContentFilter(desktopIndependentWindow: window),
+                                                   size: surfaceFrame.size) else {
+                NSGraphicsContext.restoreGraphicsState()
+                return self.captureResponse(id: request.id, error: "ScreenCaptureKit could not capture the pinned window on another Space")
+            }
+            ApplicationSurfaceImage.draw(image, in: NSRect(x: 0, y: 0, width: width, height: height))
+            NSGraphicsContext.restoreGraphicsState()
         } else {
             guard let shareableContent = self.shareableContent(),
                   !shareableContent.windows.isEmpty
@@ -708,12 +732,12 @@ private final class ComputerUseHelper {
         (error as? LiveCaptureError)?.rawValue ?? error.localizedDescription
     }
 
-    private func shareableContent() -> SCShareableContent? {
+    private func shareableContent(onScreenOnly: Bool = true) -> SCShareableContent? {
         let semaphore = DispatchSemaphore(value: 0)
         var result: SCShareableContent?
         SCShareableContent.getExcludingDesktopWindows(
             true,
-            onScreenWindowsOnly: true
+            onScreenWindowsOnly: onScreenOnly
         ) { content, _ in
             result = content
             semaphore.signal()
@@ -727,12 +751,16 @@ private final class ComputerUseHelper {
         windows: [SCWindow],
         sourceRect: CGRect
     ) -> CGImage? {
+        captureImage(filter: SCContentFilter(display: display, including: windows), size: sourceRect.size, sourceRect: sourceRect)
+    }
+
+    private func captureImage(filter: SCContentFilter, size: CGSize, sourceRect: CGRect? = nil) -> CGImage? {
         let configuration = SCStreamConfiguration()
-        configuration.sourceRect = sourceRect
-        configuration.width = max(Int(sourceRect.width.rounded(.up)), 1)
-        configuration.height = max(Int(sourceRect.height.rounded(.up)), 1)
+        if let sourceRect { configuration.sourceRect = sourceRect }
+        else { configuration.ignoreShadowsSingleWindow = true; configuration.includeChildWindows = false }
+        configuration.width = max(Int(size.width.rounded(.up)), 1)
+        configuration.height = max(Int(size.height.rounded(.up)), 1)
         configuration.showsCursor = false
-        let filter = SCContentFilter(display: display, including: windows)
         let semaphore = DispatchSemaphore(value: 0)
         var result: CGImage?
         SCScreenshotManager.captureImage(
@@ -770,14 +798,14 @@ private final class ComputerUseHelper {
         guard snapshotOwner != owner else { return }
         if let current = snapshotOwner {
             parkedSnapshots[current.pid] = (current, SnapshotState(elements: snapshotElements, processID: snapshotProcessID,
-                capturedAt: snapshotCapturedAt, windows: snapshotWindows, keyboardWindowIDs: snapshotKeyboardWindowIDs,
+                capturedAt: snapshotCapturedAt, windows: snapshotWindows, pin: snapshotPin, keyboardWindowIDs: snapshotKeyboardWindowIDs,
                 keyboardReceiver: snapshotKeyboardReceiver, processIdentity: snapshotProcessIdentity))
         }
         let parked = parkedSnapshots.removeValue(forKey: owner.pid)
         // A later process reusing an exited agent's PID never inherits its handles.
         let state = parked.flatMap { $0.owner == owner ? $0.state : nil } ?? SnapshotState()
         snapshotElements = state.elements; snapshotProcessID = state.processID; snapshotCapturedAt = state.capturedAt
-        snapshotWindows = state.windows; snapshotKeyboardWindowIDs = state.keyboardWindowIDs
+        snapshotWindows = state.windows; snapshotPin = state.pin; snapshotKeyboardWindowIDs = state.keyboardWindowIDs
         snapshotKeyboardReceiver = state.keyboardReceiver; snapshotProcessIdentity = state.processIdentity
         snapshotOwner = owner
         parkedSnapshots = parkedSnapshots.filter { (try? NativeProcessIdentity.read($0.key)) == $0.value.owner }
@@ -785,7 +813,7 @@ private final class ComputerUseHelper {
 
     private func invalidateSnapshot() {
         snapshotElements.removeAll(); snapshotWindows.removeAll(); snapshotKeyboardWindowIDs.removeAll()
-        snapshotKeyboardReceiver = nil
+        snapshotKeyboardReceiver = nil; snapshotPin = nil
         snapshotProcessID = nil; snapshotCapturedAt = nil; snapshotProcessIdentity = nil
     }
 
@@ -897,7 +925,7 @@ private final class ComputerUseHelper {
             let id = snapshot.windowID
             let closed = id.map { id in windows.map { list in !list.contains(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }) } ?? false } ?? false
             self.snapshotElements.removeAll(); self.snapshotWindows.removeAll(); self.snapshotKeyboardWindowIDs.removeAll()
-            self.snapshotKeyboardReceiver = nil
+            self.snapshotKeyboardReceiver = nil; self.snapshotPin = nil
             let stamp = UInt64(Date().timeIntervalSince1970 * 1000)
             self.snapshotProcessID = processID; self.snapshotCapturedAt = stamp
             self.snapshotProcessIdentity = processIdentity
@@ -952,7 +980,8 @@ private final class ComputerUseHelper {
             for (window, tree) in zip(surfaceWindows, trees) {
                 guard let tree else { throw NativeProcessIdentityFailure(message: "A requested window produced no usable tree.") }
                 encodedWindows.append(.init(windowID: window.windowID, title: window.title,
-                    frame: self.snapshotFrame(window.frame), zIndex: window.zIndex, tree: tree))
+                    frame: self.snapshotFrame(window.frame), zIndex: window.zIndex, tree: tree,
+                    onScreen: surface.otherSpace ? false : nil))
             }
         } catch {
             // A provider read may lose the app mid-collection. Only a definite
@@ -1027,6 +1056,7 @@ private final class ComputerUseHelper {
                 children: (node.children ?? []).map(interactionNode), offscreen: node.offscreen ?? false, name: node.name)
         }
         self.snapshotWindows = Dictionary(uniqueKeysWithValues: encodedWindows.map { ($0.windowID, interactionNode($0.tree)) })
+        self.snapshotPin = result.surface.anchorWindowID
         self.snapshotKeyboardWindowIDs = result.surface.anchorWindowID.map { Set([$0]) } ?? Set(encodedWindows.map(\.windowID))
         if let anchorID = result.surface.anchorWindowID,
            let anchor = surfaceWindows.first(where: { $0.windowID == anchorID }) {
@@ -1087,10 +1117,15 @@ private final class ComputerUseHelper {
                   let identity = self.snapshotProcessIdentity,
                   try NativeProcessIdentity.read(point.processID) == identity,
                   let root = self.snapshotWindows[point.windowID],
-                  let surface = try self.applicationSurface(processID: point.processID, requestedTitle: nil),
+                  let surface = try self.applicationSurface(processID: point.processID, requestedTitle: nil, retainedPin: snapshotPin),
                   let window = surface.accessibilityWindows.first(where: { $0.windowID == point.windowID }),
                   window.windowID == point.windowID else {
                 throw NativeInteractionFailure(code: "native_target_changed", message: "Native window/process changed or observation expired. Observe again.")
+            }
+            if surface.otherSpace {
+                guard let retained = snapshotElements[root.id], CFEqual(retained, window.element) else {
+                    throw NativeInteractionFailure(code: "native_target_changed", message: "The pinned window changed. Observe again.")
+                }
             }
             let application = AXUIElementCreateApplication(point.processID)
             _ = AXUIElementSetMessagingTimeout(application, 2)
@@ -1100,13 +1135,20 @@ private final class ComputerUseHelper {
             }
             if let elementID = action.elementID, let observed = elementChain {
                 if !observed.allSatisfy({ self.isLive($0, in: window) }),
-                   let rebound = self.rebind(observed, in: window, application: application) {
+                   let rebound = self.rebind(observed, in: window, application: surface.otherSpace ? nil : application) {
                     for (id, element) in rebound { self.snapshotElements[id] = element }
                 }
                 guard let exact = self.snapshotElements[elementID], self.element(exact, belongsTo: window) else {
                     throw NativeInteractionFailure(code: "native_target_changed", message: "The retained control no longer belongs to the observed window.")
                 }
                 hit = exact
+            } else if surface.otherSpace {
+                // Global AX hit-testing can return a different window on the
+                // current desktop. Refine only inside the exact retained root.
+                guard window.frame.contains(location) else {
+                    throw NativeInteractionFailure(code: "native_target_unavailable", message: "The point is outside the pinned window.")
+                }
+                hit = window.element
             } else {
                 var found: AXUIElement?
                 guard AXUIElementCopyElementAtPosition(application, Float(point.x), Float(point.y), &found) == .success,
@@ -1402,6 +1444,13 @@ private final class ComputerUseHelper {
               let identity = snapshotProcessIdentity, try NativeProcessIdentity.read(pid) == identity else {
             throw NativeInteractionFailure(code: "keyboard_target_expired", message: "The retained keyboard observation or process expired. Observe again.")
         }
+        if let pin = snapshotPin {
+            guard let root = snapshotWindows[pin], let retained = snapshotElements[root.id],
+                  let surface = try applicationSurface(processID: pid, requestedTitle: nil, retainedPin: pin),
+                  surface.accessibilityWindows.contains(where: { $0.windowID == pin && CFEqual($0.element, retained) }) else {
+                throw NativeInteractionFailure(code: "keyboard_target_expired", message: "The pinned window is no longer available. Observe again.")
+            }
+        }
         let windows = Dictionary(uniqueKeysWithValues: snapshotWindows.compactMap { id, node -> (CGWindowID, AXUIElement)? in
             guard snapshotKeyboardWindowIDs.contains(id), let root = snapshotElements[node.id] else { return nil }
             return (id, root)
@@ -1492,7 +1541,8 @@ private final class ComputerUseHelper {
     private func applicationSurface(
         processID: pid_t,
         requestedTitle: String?,
-        requestedWindowID: CGWindowID? = nil
+        requestedWindowID: CGWindowID? = nil,
+        retainedPin: CGWindowID? = nil
     ) throws -> ApplicationSurface? {
         let application = AXUIElementCreateApplication(processID)
         _ = AXUIElementSetMessagingTimeout(application, 2)
@@ -1503,16 +1553,30 @@ private final class ComputerUseHelper {
             throw AccessibilitySnapshotAttributes.ReadFailure.windowInventory(axWindowsCode)
         }
         let inventoriedAXWindows = rawAXWindows as? [AXUIElement] ?? []
-        let accessibilityWindows = inventoriedAXWindows
-            .filter { element in
-                self.hasAccessibilityContent(element)
-                    && self.frame(of: element).map { $0.width > 1 && $0.height > 1 } == true
-            }
-        guard let rawWindowList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
+        // A fresh exact ID or the same workflow's retained pin may reach
+        // another Space. App-wide and title discovery stay on this desktop.
+        let pin = requestedWindowID ?? retainedPin
+        guard let inventory = CGWindowListCopyWindowInfo(
+            [pin == nil ? .optionOnScreenOnly : .optionAll, .excludeDesktopElements],
             kCGNullWindowID
         ) as? [[String: Any]] else {
             throw NativeInteractionFailure(code: "window_server_inventory_failed", message: "Window Server inventory was unavailable; visibility could not be established.")
+        }
+        let rawWindowList: [[String: Any]]
+        if let pin {
+            guard let record = inventory.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == pin }),
+                  (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == processID else { return nil }
+            if (record[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue != true {
+                guard let candidate = OtherSpaceWindow(record: record, pin: pin, processID: processID) else { return nil }
+                return try self.otherSpaceSurface(candidate, application: application, roots: inventoriedAXWindows)
+            }
+            rawWindowList = inventory.filter { ($0[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true }
+        } else {
+            rawWindowList = inventory
+        }
+        let accessibilityWindows = inventoriedAXWindows.filter { element in
+            self.hasAccessibilityContent(element)
+                && self.frame(of: element).map { $0.width > 1 && $0.height > 1 } == true
         }
         let cgWindows = rawWindowList.enumerated().compactMap { index, window -> (id: CGWindowID, title: String?, frame: CGRect, zIndex: Int)? in
             guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == processID,
@@ -1650,6 +1714,40 @@ private final class ComputerUseHelper {
         )
     }
 
+    private func otherSpaceSurface(_ candidate: OtherSpaceWindow, application: AXUIElement,
+                                   roots: [AXUIElement]) throws -> ApplicationSurface? {
+        let locked = sessionLocked()
+        if locked == true {
+            throw NativeInteractionFailure(code: "session_locked", message: "The Mac is locked. Windows cannot be read until the Mac is unlocked.")
+        }
+        // AXWindows can omit windows on inactive Spaces. Some apps still
+        // publish them as their main/focused window or direct AX children.
+        var candidates = roots
+        for attribute in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            if let root = accessibilityElementAttribute(application, attribute as CFString) { candidates.append(root) }
+        }
+        if !candidates.contains(where: { NativeWindowIdentity.read($0) == candidate.id }) {
+            candidates += elementsAttribute(application, kAXChildrenAttribute as CFString).filter {
+                stringAttribute($0, kAXRoleAttribute as CFString) == kAXWindowRole as String
+            }
+        }
+        var owner: pid_t = 0
+        var minimized: CFTypeRef?
+        guard let root = candidate.root(in: candidates, windowID: NativeWindowIdentity.read, equal: { CFEqual($0, $1) }),
+              AXUIElementGetPid(root, &owner) == .success,
+              stringAttribute(root, kAXRoleAttribute as CFString) == kAXWindowRole as String,
+              AXUIElementCopyAttributeValue(root, kAXMinimizedAttribute as CFString, &minimized) == .success,
+              candidate.permits(owner: owner, hidden: NSRunningApplication(processIdentifier: owner)?.isHidden,
+                                minimized: minimized as? Bool, locked: locked),
+              let frame = self.frame(of: root), frame.width > 1, frame.height > 1,
+              hasAccessibilityContent(root) else { return nil }
+        let title = meaningfulAccessibilityText(stringAttribute(root, kAXTitleAttribute as CFString)) ?? candidate.title
+        return ApplicationSurface(
+            accessibilityWindows: [.init(element: root, windowID: candidate.id, title: title, frame: candidate.frame, zIndex: 0)],
+            captureWindows: [.init(windowID: candidate.id, frame: candidate.frame, zIndex: 0)],
+            frame: candidate.frame, otherSpace: true)
+    }
+
     private func accessibilityWindow(
         in application: AXUIElement,
         matching frame: CGRect,
@@ -1743,7 +1841,7 @@ private final class ComputerUseHelper {
     /// Finds the observed control again after the app replaced its element: first
     /// on the hit path at its observed centre, then anywhere in its window.
     private func rebind(_ chain: [NativeInteractionNode], in window: ApplicationSurfaceWindow,
-                        application: AXUIElement) -> [String: AXUIElement]? {
+                        application: AXUIElement?) -> [String: AXUIElement]? {
         guard let target = chain.first else { return nil }
         func describe(_ element: AXUIElement) -> NativeLiveElementDescription {
             let role = self.stringAttribute(element, kAXRoleAttribute as CFString)
@@ -1753,7 +1851,7 @@ private final class ComputerUseHelper {
             NativeTargetRebinder.rebind(chain: chain, window: window.element, candidates: candidates, describe: describe,
                 parent: { self.parent(of: $0) }, same: { CFEqual($0, $1) })
         }
-        if let frame = target.frame {
+        if let application, let frame = target.frame {
             var hit: AXUIElement?
             if AXUIElementCopyElementAtPosition(application, Float(frame.midX), Float(frame.midY), &hit) == .success, let hit {
                 var path: [AXUIElement] = []

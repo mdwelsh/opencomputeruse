@@ -221,6 +221,28 @@ Please report it privately, as described in [SECURITY.md](SECURITY.md).
 - **Agents share one queue.** Requests are handled one at a time, so a long
   look at a big app by one agent briefly delays the others.
 
+### Working on another macOS Space
+
+In this fork, call `computer_use_list_apps` and pass the target's exact
+`window_id` to `computer_use_observe`, even when `on_screen` is false. For
+example, if Chrome's window ID is 42:
+
+```json
+{"app_target":"Google Chrome","window_id":42,"include_screenshot":true}
+```
+
+Use the returned element IDs with `computer_use_action_batch` as usual. The
+window stays pinned across actions and title changes. App-wide and title-only
+searches still use the current desktop. Open Computer Use does not switch
+Spaces or move windows between them.
+
+This is best effort: macOS must expose that window through Accessibility.
+Some apps expose only their main or focused window on an inactive Space.
+Minimized windows and hidden apps aren't supported. If the window is unavailable,
+don't substitute another window. If only the screenshot fails, the Accessibility
+tree is still usable. Some apps pause drawing or ignore input on inactive Spaces;
+verify changes before retrying.
+
 ## Found a bug?
 
 Your agent can report it for you. Open Computer Use saves the report on your

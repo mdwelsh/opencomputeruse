@@ -215,6 +215,39 @@ for (const [name, windows, anchor, expected] of [
     assert.deepEqual(events, [{ method: 'target', ...target(101, expected), window_ids: windows.map(w => w.windowID) }]);
   });
 }
+test('a window on another Space stays pinned for screenshots, actions and refresh', async t => {
+  const raw = snapshot([{ ...window(42, 0), onScreen: false }]);
+  raw.surface.anchorWindowID = 42;
+  const { broker, requests } = await engineFixture(t, raw, {
+    captureApplicationSurface: { success: false, error: 'capture unavailable' },
+  });
+  await broker.start();
+  const result = await broker.request('tools/call', { name: 'use_observe',
+    arguments: { app_target: 'Fixture', window_id: 42, include_screenshot: true } });
+  const observed = JSON.parse(result.content[0].text).snapshot.surface.windows;
+  assert.equal(observed[0].on_screen, false);
+  assert.equal(JSON.parse(result.content[1].text).screenshot_error, 'capture unavailable');
+  const preview = requests.find(r => r.action === 'captureApplicationSurface').preview;
+  assert.equal(preview.anchorWindowID, 42);
+  assert.deepEqual(preview.windowIDs, [42]);
+  await broker.request('tools/call', { name: 'use_action_batch',
+    arguments: { settle_ms: 0, actions: [{ kind: 'click', element: 'w42' }] } });
+  assert.equal(requests.find(r => r.action === 'accessibilityInteraction').accessibilityInteraction.point.windowID, 42);
+  assert.deepEqual(requests.filter(r => r.action === 'accessibilitySnapshot').map(r => r.accessibilitySnapshot.windowID), [42, 42]);
+});
+
+test('a missing pinned window cannot fall back to a screenshot of other windows', async t => {
+  const raw = snapshot([]);
+  raw.surface.unavailableWindowID = 42;
+  const { broker, requests } = await engineFixture(t, raw);
+  await broker.start();
+  const result = await broker.request('tools/call', { name: 'use_observe',
+    arguments: { app_target: 'Fixture', window_id: 42, include_screenshot: true } });
+  assert.equal(JSON.parse(result.content[0].text).snapshot.surface.unavailable_window_id, 42);
+  assert.match(JSON.parse(result.content[1].text).screenshot_error, /No observed window/);
+  assert.equal(requests.some(r => r.action === 'captureApplicationSurface'), false);
+});
+
 test('engine action window survives post-action observation and hotkey publishes before dispatch', async t => {
   const { broker, events } = await engineFixture(t, snapshot([window(7, 0), window(9, 1)]));
   await broker.start();

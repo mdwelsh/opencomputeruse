@@ -40,7 +40,7 @@ function backgroundObserveTool() {
           type: "string",
           description: "Optional case-insensitive window-title substring.",
         },
-        window_id: { type: "integer", minimum: 1, maximum: 4294967295, description: "Exact observed window ID; remains bound across title changes. Cannot be combined with window_title." },
+        window_id: { type: "integer", minimum: 1, maximum: 4294967295, description: "Exact window ID from list_apps; remains bound across title changes. Use this for a window on another macOS Space (on_screen: false). Requires a non-minimized window exposed by Accessibility. App-wide and title searches only see the current desktop. Cannot be combined with window_title." },
         include_screenshot: {
           type: "boolean",
           default: false,

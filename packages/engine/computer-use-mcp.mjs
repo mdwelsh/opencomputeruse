@@ -212,6 +212,9 @@ async function captureAirpointObservation(appTarget, windowTitle, windowID, expe
 }
 
 async function captureAirpointSurfaceImage(snapshot) {
+  if (!snapshot.captureWindowIDs.length) {
+    throw new Error("No observed window is available for capture");
+  }
   if (!helperCommandDirectory) {
     throw new Error("The signed Computer Use helper is unavailable.");
   }
@@ -228,6 +231,7 @@ async function captureAirpointSurfaceImage(snapshot) {
           value: String(snapshot.pid),
           path,
           windowIDs: snapshot.captureWindowIDs,
+          anchorWindowID: snapshot.scopeWindowID,
         },
       },
       { timeoutMs: 35_000, pollMs: 25 },

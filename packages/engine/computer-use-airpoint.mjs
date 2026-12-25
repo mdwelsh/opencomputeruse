@@ -186,6 +186,7 @@ export function normalizeAirpointSnapshot(raw) {
       if (!tree || !frame) return null;
       return {
         windowID: window.windowID,
+        onScreen: window.onScreen,
         title: meaningfulString(window.title),
         zIndex: Number.isInteger(window.zIndex) ? window.zIndex : index,
         frame,
@@ -225,6 +226,7 @@ export function normalizeAirpointSnapshot(raw) {
         : internalWindows.length,
       windows: internalWindows.map((window) => ({
         window_id: window.windowID,
+        ...(window.onScreen === false ? { on_screen: false } : {}),
         ...(window.title ? { title: window.title } : {}),
         z_index: window.zIndex,
         frame: frameArray(window.frame),
